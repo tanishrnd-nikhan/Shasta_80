@@ -1,0 +1,805 @@
+/*
+ * Interrupt.c
+ *
+ *  Created on: Jan 21, 2025
+ *      Author: Ankit
+ */
+
+
+#include"main.h"
+
+#include "Variable.h"
+#include"ChargState.h"
+#include"OcppApi.h"
+#include"ExtFlash.h"
+#include"ChargerData.h"
+#include"LocalAuthList.h"
+#include"EEPROM.h"
+#include"ChargerData.h"
+#include"Gsm.h"
+#include"tim.h"
+
+
+
+uint16_t Adc1dataConverted[NumOfConversionAdc1]; /* BUFFER TO STORE ADC1 DATA */
+uint16_t CounterMeterData = 0;
+uint16_t CountForTFT = 0;
+uint8_t Fault_Deduct = 0;
+uint8_t PilotState = 0;
+uint8_t CountToClearWireStsFlag = 0;
+_Bool CheckWireStsFlag = 0;
+extern uint16_t humidity;
+
+/*<----------- Variable To Store The ADC Value ----------->*/
+uint16_t GroundFaultAdc = 0;
+uint16_t TempProbe1 = 0;
+uint16_t TempProbe2 = 0;
+uint16_t TempProbe3 = 0;
+uint16_t TempProbe4 = 0;
+uint16_t EvTempProbe1 = 0;
+uint16_t EvTempProbe2 = 0;
+uint16_t PilotFeedbackAnalog = 0;
+uint16_t EvPlugPP = 0;
+_Bool relayfault = 0;
+uint8_t CountTOGetWireSts = 0;
+_Bool WireStatus = 1;
+uint8_t CurrentAllocation_Lim = 0;
+uint8_t ChargerCurrentLim = 0;
+
+uint32_t OC_Count = 0;  // Over Current Fault Count
+uint32_t OV_Count = 0;  // Over Voltage Fault Count
+uint32_t CS_Count = 0;  // Charging State count
+
+
+/*<----------------------- Macros --------------------------->*/
+
+#define LOWVOLTAGE_LIM 167
+#define HIGHVOLTAGE_LIM 277
+#define PROBE_HIGHTEMP_LIM 210
+#define FINISHING_TIM_MS 3500
+#define COUNT_TO_WAIT 500000
+#define NO_OF_SAMPLES 10000
+#define WIRE_PRESENT 4500
+#define WIRE_NOTPRESENT 4400
+#define OVERCURRENT_LIM 80
+
+/*<------------------------------------------------------->*/
+
+void Counters(void);
+void FaultHandler(void);
+void InitChargerMode(void);
+_Bool StuckChannelTest(void);
+
+/*<---------------------------- Interrupt Application ------------------------>*/
+void AppInterrupt(void){
+
+
+   Counters();
+   Adc_Start(); /* Start ADC Every 1 SEC */
+
+   /**************************************************************************************/
+   //# HardFreeVend Mode Through Switch
+   if(HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_9) == GPIO_PIN_SET){
+	   ChrgConfig.FreeVendMode = HardFreeVendMode;
+   }
+   else{
+	   ChrgConfig.FreeVendMode = 0;
+   }
+
+   /**************************************************************************************/
+   InitializePilotState();
+   InitChargerMode();
+   FaultHandler();
+
+   /**************************************************************************************/
+  //# Check WireStatus
+   if(CheckWireStsFlag){
+	   CountTOGetWireSts++;
+	   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, 1); //# Enable Pin For Check Wire Sts
+	   if(CountTOGetWireSts >= 10){
+		   CountTOGetWireSts = 0;
+		   HAL_TIM_Base_Start_IT(&htim12);    //# Timer Update Event Interrupt Every 1us
+	   }
+   }else{
+	   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, 0); //# Disable Pin For Check Wire Sts
+	   HAL_TIM_Base_Stop_IT(&htim12);
+   }
+
+   /**************************************************************************************/
+}
+
+/******************************************************************************************************************/
+/******************************************************************************************************************/
+uint16_t Count1Sec = 0; //# Count For 1Sec
+uint8_t WeldCheckCount = 0;
+uint16_t CountToCheckWireSts = 0;
+_Bool DebugMode = 1;
+uint16_t Counter500Ms = 0;
+
+void Counters(void){
+
+	/*------------ Counter 500 Ms -----------*/
+	Counter500Ms++;
+	if(Counter500Ms >= 500){
+		Counter500Ms = 0;
+		CountForTFT++; //# Counter Used For Tft Handling
+
+	}
+
+	/*<-------- Counter For 1Sec ----------->*/
+	Count1Sec++;
+	if(Count1Sec >= 1000){
+
+		/**************************************************************************************/
+		WatchDogRefresh();
+		Count1Sec= 0;
+		CounterMeterData++; //# Counter Used For Metering
+
+		/**************************************************************************************/
+
+		if(ChrgConfig.HeartbeatInterval > 5){
+			SecServer.HartbeatTimer++; //# Counter Used for Send HeartBeat to Server
+			PrimServer.HartbeatTimer++;
+		}
+
+
+		/**************************************************************************************/
+		if(PrimServer.ServerState == OcpplinkupFailed || SecServer.ServerState == OcpplinkupFailed){
+			ChrgConfig.BootIntervel++;
+		}
+
+	    /**************************************************************************************/
+		//# Perform Stuck Channel Test
+		WeldCheckCount++;
+		if(WeldCheckCount >= 10)
+		{
+			WeldCheckCount = 0;
+			if(Connector1.chargerstate != Charging){StuckChannelTest();}
+		}
+
+	    /**************************************************************************************/
+		//# Set Period Of Time To Check Wire Status As Of Now 120 Sec
+		if((!CheckWireStsFlag && PilotState == Available) || (Connector1.chargerstate == Faulted && PilotState == Available)){
+			CountToCheckWireSts++; // As of now set Period of time 2 min
+			if(CountToCheckWireSts >= 10){
+				CountToCheckWireSts = 0;
+				CheckWireStsFlag = 1;
+			}
+		}else{
+			CountToCheckWireSts = 0;
+			WireStatus = Present;
+		}
+	}
+}
+
+/******************************************************************************************************************/
+/******************************************************************************************************************/
+/* Trigger ADC1 and ADC3*/
+void Adc_Start(void) {
+    static uint16_t counter = 0;
+    static uint8_t counterForTemp = 0;
+    static uint8_t pilotAvgCount = 0;
+    static uint32_t pilotAvgSum = 0;
+    static uint32_t tempSum[6] = {0};  // TempProbe1-4, EvPlug1, EvPlug2
+
+    counter++;
+    if (counter <= 1) return;
+    counter = 0;
+
+    HAL_ADC_Start_DMA(&hadc1, (uint32_t*)Adc1dataConverted, NumOfConversionAdc1);
+
+    GroundFaultAdc = Adc1dataConverted[0];
+    EvPlugPP = Adc1dataConverted[7];
+
+    // Pilot ADC Average (>> 4 is /16)
+    pilotAvgSum += Adc1dataConverted[6];
+    if (++pilotAvgCount == 16) {
+        PilotFeedbackAnalog = pilotAvgSum >> 4;
+        pilotAvgSum = 0;
+        pilotAvgCount = 0;
+    }
+
+    // Temperature and Plug ADC sums
+    tempSum[0] += Adc1dataConverted[1];
+    tempSum[1] += Adc1dataConverted[3];
+    tempSum[2] += Adc1dataConverted[4];
+    tempSum[3] += Adc1dataConverted[8];
+    tempSum[4] += Adc1dataConverted[2];
+    tempSum[5] += Adc1dataConverted[5];
+
+    if (++counterForTemp == 50) {
+        const uint32_t mult = 1311;  // 2^16 / 50 ≈ 1310.72 (scaled up by 2^16)
+        TempProbe1 = (tempSum[0] * mult) >> 16;
+        TempProbe2 = (tempSum[1] * mult) >> 16;
+        TempProbe3 = (tempSum[2] * mult) >> 16;
+        TempProbe4 = (tempSum[3] * mult) >> 16;
+        EvTempProbe1 = (tempSum[4] * mult) >> 16;
+        EvTempProbe2 = (tempSum[5] * mult) >> 16;
+
+        for (uint8_t i = 0; i < 6; i++) tempSum[i] = 0;
+        counterForTemp = 0;
+    }
+}
+
+/*-------------------------------------------------------------------------------------------------------------*/
+/*--------------------------------------------- Fault Handler  ------------------------------------------------*/
+/*-------------------------------------------------------------------------------------------------------------*/
+uint8_t wait_ccid = 0;
+_Bool WireStsFault = 0;
+uint32_t CountToDeclareFault = 0; uint8_t FaultCount = 0;
+void FaultHandler(void)
+{
+	OC_Count++;
+	OV_Count++;
+	FaultCount++;
+	CS_Count++;
+	switch(FaultCount){
+
+	case 1:
+	//#1. Ground Fault Deduction
+	if(HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_14) == GPIO_PIN_RESET){
+		Fault_Deduct = GroundFault_Deduct;
+		Connector1.falutcode = GroundFailure;
+		Chrg1State.StateFlags |= DATAREADY;
+		Connector1.chargerstate = Faulted;
+	}
+	break;
+
+	case 2:
+	//# 2. High Voltage Fault Deduct
+	if(EvStatus.MeterVoltage >= HIGHVOLTAGE_LIM){
+		if(OV_Count > 10000) // 10 Second Over voltage will trigger the fault
+		{
+			OV_Count = 11000;
+			Fault_Deduct = HighVoltageFault ;
+			Connector1.falutcode = OverVoltage;
+			Chrg1State.StateFlags |= DATAREADY;
+			Connector1.chargerstate = Faulted;
+		}
+	}
+	else
+		OV_Count = 0;
+	break;
+
+	case 3:
+	//# 3. Low Voltage Fault Deduct
+	if(EvStatus.MeterVoltage != 0){
+		if(EvStatus.MeterVoltage <= LOWVOLTAGE_LIM ){
+			Fault_Deduct = LowVoltageFault;
+			Connector1.falutcode = UnderVoltage;
+			Chrg1State.StateFlags |= DATAREADY;
+			Connector1.chargerstate = Faulted;
+		}
+	}
+	break;
+
+	case 4:
+	//# 4. CCID Fault Deduct
+	if(Connector1.chargerstate == Charging){
+		wait_ccid++;
+		if((HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_13) == 1) && (wait_ccid >= 40)){
+			wait_ccid = 30;
+			if(HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_12) == 0)
+			{
+				Fault_Deduct = CCIDFault;
+				Connector1.falutcode = GroundFailure;  // CCIDFault
+				Chrg1State.StateFlags |= DATAREADY;
+				Connector1.chargerstate = Faulted;
+			}
+		}
+	}
+    break;
+
+	case 5:
+	//# 5. Over Current Fault
+	if(EvStatus.MeterCurrent > OVERCURRENT_LIM)
+	{
+		if(OC_Count > 60000) // 60 Second Over Current will trigger over current fault
+		{
+			OC_Count = 61000;
+			Fault_Deduct = OvercurrentFault;
+			Connector1.falutcode = OverCurrentFailure;
+			Chrg1State.StateFlags |= DATAREADY;
+			Connector1.chargerstate = Faulted;
+		}
+	}
+	else
+		OC_Count = 0;
+    break;
+
+	case 6:
+	//# 6. Check RelayFault
+	if(relayfault != 0){
+		Fault_Deduct = RelayFault;
+		Connector1.falutcode = OtherError;   // RelayFault
+		Chrg1State.StateFlags |= DATAREADY;
+		Connector1.chargerstate = Faulted;
+	}
+	break;
+
+	case 7:
+	//# 7. Over Temperature Fault
+	if(TempProbe1 != 0 || TempProbe2 != 0 || TempProbe3!=0 || TempProbe4!= 0){
+		if((TempProbe1 <= PROBE_HIGHTEMP_LIM) || (TempProbe2 <= PROBE_HIGHTEMP_LIM) || (TempProbe3 <= PROBE_HIGHTEMP_LIM) || (TempProbe4 <= PROBE_HIGHTEMP_LIM)){
+			Fault_Deduct = HighTempFault;
+			Connector1.falutcode = HighTemperature;   // RelayFault
+			Chrg1State.StateFlags |= DATAREADY;
+			Connector1.chargerstate = Faulted;
+		}
+	}
+	break;
+
+	case 8:
+	//# 8. Handle Wire Theft Fault
+	if(!WireStatus){
+		WireStsFault = WireThefted;
+		Connector1.falutcode = CABLE_TAMPER_ALERT;   // Wire Theft Fault
+		Chrg1State.StateFlags |= DATAREADY;
+		Connector1.chargerstate = Faulted;
+	}
+	else{
+		WireStsFault = WireNotThefted;
+	}
+	break;
+
+	case 9:
+	//# 9. Over Current Allocation Fault
+/*	if(EvStatus.MeterCurrent > CurrentAllocation_Lim){
+		Fault_Deduct = CurrentOverAllocation;
+		Connector1.falutcode = OverCurrentFailure;
+		Chrg1State.StateFlags |= DATAREADY;
+		Connector1.chargerstate = Faulted;
+	}*/
+	break;
+
+	case 10:
+	//#10. Humidity Error
+	if(humidity >= 80){
+		Fault_Deduct = humidityerr;
+		Connector1.falutcode = OtherError;
+		Chrg1State.StateFlags |= DATAREADY;
+		Connector1.chargerstate = Faulted;
+	}
+	break;
+
+	case 11:
+	if(Fault_Deduct != 0){
+		RelayOff;
+	}
+	break;
+
+	default:
+		FaultCount = 0;
+		break;
+	}
+}
+
+/*------------------------------------------------------------------------------------------------------------*/
+/*------------------------------------------------------------------------------------------------------------*/
+uint8_t StuckChWait = 0;
+_Bool StuckChannelTest(void)
+{
+	HAL_GPIO_WritePin(WELD_EN1_GPIO_Port, WELD_EN1_Pin, 1);
+	StuckChWait++;
+	if((HAL_GPIO_ReadPin(STUCK_CH1_GPIO_Port ,STUCK_CH1_Pin) == 1)
+	|| HAL_GPIO_ReadPin(STUCK_CH1_GPIO_Port ,STUCK_CH1_Pin) == 1)
+	{
+		relayfault = 1;
+	}else{
+		relayfault = 0;
+	}
+    if(StuckChWait >= 5){
+    	HAL_GPIO_WritePin(WELD_EN1_GPIO_Port, WELD_EN1_Pin, 0);
+    	StuckChWait = 0;
+    }
+	return relayfault;
+}
+
+/*-------------------------------------------------------------------------------------------------------------*/
+/*----------------------------------------Initialize Pilot & it's State ---------------------------------------*/
+/*-------------------------------------------------------------------------------------------------------------*/
+uint16_t wait = 0;
+void InitializePilotState(void) {
+
+	if(PilotState != Unavailable){
+    // Available State Check
+    if (PilotFeedbackAnalog > AVAILABLE_MIN && PilotFeedbackAnalog < AVAILABLE_MAX) {
+        if (PilotState == Finishing) {
+            if (++wait >= FINISHING_TIM_MS) {
+                PilotState = Available;
+                Connector1.chargerstate = Available;
+                Chrg1State.StateFlags |= DATAREADY;
+                wait = 0;
+            }
+        } else {
+            PilotState = Available;
+            Connector1.chargerstate = Available;
+            Chrg1State.StateFlags |= DATAREADY;
+        }
+        return;
+    }
+
+    // Preparing State Check
+    if (PilotFeedbackAnalog > PREPARING_MIN && PilotFeedbackAnalog < PREPARING_MAX) {
+        if (PilotState == Finishing) {
+            if (++wait >= FINISHING_TIM_MS) {
+                PilotState = Preparing;
+                Connector1.chargerstate = Preparing;
+                Chrg1State.StateFlags |= DATAREADY;
+                wait = 0;
+            }
+        } else {
+            PilotState = Preparing;
+            Connector1.chargerstate = Preparing;
+            Chrg1State.StateFlags |= DATAREADY;
+        }
+        return;
+    }
+
+    // Charging State Check
+    if (PilotFeedbackAnalog > CHARGING_MIN && PilotFeedbackAnalog < CHARGING_MAX) {
+        if (PilotState == Finishing) {
+            if (++wait >= FINISHING_TIM_MS) {
+                if(ScheduledChangeAvailabilityFlag_0){
+        			ChrgConfig.Conn0Availability = RESET;
+        			ChrgNStateSecSer.chargerstate = Unavailable;
+        			Connector1.chargerstate = Unavailable;
+        			PilotState = Unavailable;
+        			Chrg1State.StateFlags |= DATAREADY;
+        			wait = 0;
+                }
+                else if(ScheduledChangeAvailabilityFlag_1){
+        			ChrgConfig.Conn1Availability = RESET;
+        			ChrgNStateSecSer.chargerstate = Unavailable;
+        			Connector1.chargerstate = Unavailable;
+        			PilotState = Unavailable;
+        			Chrg1State.StateFlags |= DATAREADY;
+        			wait = 0;
+                }
+                else{
+                	PilotState = Preparing;
+                    Connector1.chargerstate = Preparing;
+                    Chrg1State.StateFlags |= DATAREADY;
+                    wait = 0;
+                }
+            }
+            return;
+        }
+
+        if (PilotState != Unavailable && Connector1.chargerstate != Faulted) {
+            GPIO_PinState plugDetect = HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_13);
+
+            if (plugDetect == GPIO_PIN_RESET) {
+                Connector1.chargerstate = Preparing;
+            } else if (plugDetect == GPIO_PIN_SET) {
+                Connector1.chargerstate = Charging;
+            }
+
+            Chrg1State.StateFlags |= DATAREADY;
+            PilotState = Charging;
+        }
+    }
+	}
+}
+
+/******************************************************************************************************************/
+/******************************************************************************************************************/
+_Bool RemoteStopSenseInFreeVend = 0;
+void HardfreeVendHandler(void)
+{
+	CS_Count = 0;
+	switch(PilotState)
+	{
+
+	//# In Case The Pilot State Is Available and Charging is ongoing it will goto finishing state First
+	case Available:
+		if(HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_13) == 1)
+		{ RelayOff; SetPilotPWM();
+		PilotState = Finishing; }
+		Chrg1State.StateFlags |= DATAREADY;
+		RemoteStopSenseInFreeVend = RESET;
+	break;
+
+    //# In Case The Pilot State Is Preparing and Charging is ongoing it will goto finishing state First
+    case Preparing:
+    	if(HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_13) == 1)
+    	{ RelayOff; PilotState = Finishing;	}
+    	 SetPilotPWM();
+    	 Chrg1State.StateFlags |= DATAREADY;
+    break;
+
+    //# In Case Charging Make Relay on
+    case Charging:
+    	if(!RemoteStopSenseInFreeVend){
+    		RelayOn;  SetPilotPWM();
+        	Connector1.chargerstate = Charging;
+        	break;
+    	}
+    	else if(RemoteStopSenseInFreeVend){
+        	if(Chrg1State.StateFlags & STARTCHARGE)
+        	{
+        		RelayOn;
+        		Connector1.chargerstate = Charging;
+        		Chrg1State.StateFlags |= DATAREADY;
+        		RemoteStopSenseInFreeVend = RESET;
+
+        	}
+        	SetPilotPWM();
+        break;
+    	}
+
+    default:
+    	break;
+	}
+	/*******************************************************************************************************/
+    //# Stop charging
+    if(Chrg1State.StateFlags & STOPCHARGE){
+    	RelayOff;
+    	PilotState = Finishing;
+    	Connector1.chargerstate = Finishing;
+        Chrg1State.StateFlags |= DATAREADY;
+        RemoteStopSenseInFreeVend = SET;
+    }
+
+}
+/******************************************************************************************************************/
+/******************************************************************************************************************/
+void AuthModeHandler(void)
+{
+       //# Start Transition In AUTH Mode
+        switch(PilotState){
+
+        //# In Case The Pilot State Is Available and Charging is ongoing it will goto finishing state First
+        case Available:
+        	if(HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_13) == 1) {
+        		RelayOff;
+        		SetDutyPilot(1000);//SetPilotPWM();
+        		PilotState = Finishing;
+        		Connector1.chargerstate = Finishing;
+        		Chrg1State.StateFlags |= DATAREADY;
+        	}
+        	CS_Count = 0;
+        break;
+
+        //# In Case The Pilot State Is Preparing Charging Is on In AuthMode
+        case Preparing:
+        	if(HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_13) == 1)
+        	{
+        		RelayOff;
+        		PilotState = Finishing;
+        		Connector1.chargerstate = Finishing;
+        		Chrg1State.StateFlags |= DATAREADY;
+        	}
+    		SetDutyPilot(1000);//SetPilotPWM();
+//        	SetPilotPWM();
+        	CS_Count = 0;
+        break;
+
+        //# In Case The Pilot State Is Charging Relay On In auth Mode
+        case Charging:
+        	if(Chrg1State.StateFlags & STARTCHARGE)
+        	{
+        		if(CS_Count > 1500)
+        		{
+        			CS_Count = 1600;
+        			RelayOn;
+        			Connector1.chargerstate = Charging;
+        			Chrg1State.StateFlags |= DATAREADY;
+        		}
+        	}
+        	SetPilotPWM();
+        break;
+        //# In Case The Pilot State Is Charging Relay On In auth Mode
+        case Faulted:
+//        	if(Chrg1State.StateFlags == STARTCHARGE)
+//        	{
+//        		RelayOn;
+//        		SetPilotPWM();
+//        		Connector1.chargerstate = Charging;
+//        		Chrg1State.StateFlags |= DATAREADY;
+//        	}
+        	CS_Count = 0;
+        break;
+        default:
+        	break;
+        }
+    /*******************************************************************************************************/
+    //# Stop charging
+    if(Chrg1State.StateFlags & STOPCHARGE){
+    	RelayOff;
+    	PilotState = Finishing;
+    	Connector1.chargerstate = Finishing;
+        Chrg1State.StateFlags |= DATAREADY;
+    }
+    /*******************************************************************************************************/
+}
+/******************************************************************************************************************/
+/******************************************************************************************************************/
+void InitChargerMode(void){
+
+switch(ChrgConfig.FreeVendMode)
+{
+
+//# Handling Charger In AuthMode
+    case 0:
+        if(Connector1.chargerstate != Faulted){ AuthModeHandler(); }
+	    break;
+
+//# Handling Charger in HardFreeVend Mode
+    case 1:
+	    if(Connector1.chargerstate != Faulted){ HardfreeVendHandler(); }
+	    break;
+
+//# Handling Charger in SoftFreeVend Mode
+    case 2:
+	    break;
+
+    default:
+    	break;
+
+  }
+
+}
+/******************************************************************************************************************/
+/*<---------------- Adjust PWM Duty According to Current ----------------->*/
+/******************************************************************************************************************/
+void SetPilotPWM(void){
+
+	uint16_t duty;
+	uint8_t AvailableCurrent = CurrentAllocation_Lim;
+
+	 if(AvailableCurrent == 0)
+	{
+		duty = 1000; // Changed from 500  /*At Initial State Duty Is 50%*/
+		SetDutyPilot(duty);
+	}
+	else{
+	if(AvailableCurrent <= 6){
+        duty = 100;
+		SetDutyPilot(duty);
+	}
+	else if(AvailableCurrent <= 51 && AvailableCurrent > 6){
+
+		duty = ((AvailableCurrent/0.6) * 10);
+		SetDutyPilot(duty);
+	}
+	else if(AvailableCurrent <= 80 && AvailableCurrent > 51){
+
+		duty = (((AvailableCurrent/2.5) + 65) * 10);
+		if(duty < 960){
+			SetDutyPilot(duty);
+		}
+		else if(duty > 960){
+			duty = 1000; // changed form 960
+			SetDutyPilot(duty);
+ 	     }
+ 	  }
+   }
+}
+/******************************************************************************************************************/
+/*<------------------- Initialize BCD Switch State ----------------->*/
+/******************************************************************************************************************/
+uint8_t BcdState = 0;
+
+// Function to read GPIO pin values
+static uint8_t ReadBcdSwitchState(void) {
+    // Return a 3-bit value representing the state of the 3 pins (GPIO_PIN_0, GPIO_PIN_1, GPIO_PIN_2)
+    uint8_t state = 0;
+
+    if (HAL_GPIO_ReadPin(GPIOF, GPIO_PIN_0) == GPIO_PIN_RESET) state |= 0x01;  // Bit 0
+    if (HAL_GPIO_ReadPin(GPIOF, GPIO_PIN_1) == GPIO_PIN_RESET) state |= 0x02;  // Bit 1
+    if (HAL_GPIO_ReadPin(GPIOF, GPIO_PIN_2) == GPIO_PIN_RESET) state |= 0x04;  // Bit 2
+
+    return state;
+}
+/******************************************************************************************************************/
+/******************************************************************************************************************/
+// Function to initialize the BCD switch state
+void InitilizeBcdSwitchState(void) {
+    uint8_t switchState = ReadBcdSwitchState();
+
+    // Using a switch-case to map the pin states to BcdState values
+    switch (switchState) {
+        case 0x07:
+            BcdState = BcdState_7;
+            ChargerCurrentLim = CurrentLim_80;
+            CurrentAllocation_Lim = ChargerCurrentLim;
+            break;
+
+        case 0x05:
+            BcdState = BcdState_5;
+            ChargerCurrentLim = CurrentLim_60;
+            CurrentAllocation_Lim = ChargerCurrentLim;
+            break;
+
+        case 0x06:
+            BcdState = BcdState_6;
+            ChargerCurrentLim = CurrentLim_70;
+            CurrentAllocation_Lim = ChargerCurrentLim;
+            break;
+
+        case 0x03:
+            BcdState = BcdState_3;
+            ChargerCurrentLim = CurrentLim_40;
+            CurrentAllocation_Lim = ChargerCurrentLim;
+            break;
+
+        case 0x04:
+            BcdState = BcdState_4;
+            ChargerCurrentLim = CurrentLim_50;
+            CurrentAllocation_Lim = ChargerCurrentLim;
+            break;
+
+        case 0x02:
+            BcdState = BcdState_2;
+            ChargerCurrentLim = CurrentLim_30;
+            CurrentAllocation_Lim = ChargerCurrentLim;
+            break;
+
+        case 0x01:
+            BcdState = BcdState_1;
+            ChargerCurrentLim = CurrentLim_20;
+            CurrentAllocation_Lim = ChargerCurrentLim;
+            break;
+
+        case 0x00:
+            BcdState = BcdState_0;
+            ChargerCurrentLim = CurrentLim_10;
+            CurrentAllocation_Lim = ChargerCurrentLim;
+            break;
+
+        default:
+           	break;
+
+    }
+    if((EEPROMConfiguration.CH1CurrentLimit >= 80) || (EEPROMConfiguration.CH1CurrentLimit <= 0))
+    { EEPROMConfiguration.CH1CurrentLimit = CurrentAllocation_Lim; }
+
+}
+
+/*****************************************************************************************************************/
+/*****************************************************************************************************************/
+// 4560 with cable
+// 4350 without cable
+uint8_t CountForWireTheftcheck = 0;
+uint16_t CounterAvg = 0;
+uint32_t Counterus = 0;
+uint32_t Counts = 0;
+void CheckWireTheftFault(void){
+	if(HAL_GPIO_ReadPin(GPIOG, GPIO_PIN_15) == 0){
+		CountForWireTheftcheck++;
+		CounterAvg++;
+	}
+}
+_Bool WireTheftFaultStatus(void){
+    Counts++;
+    if(Counts > COUNT_TO_WAIT){
+    	Counterus++;
+    	if(Counterus < NO_OF_SAMPLES){
+    		CheckWireTheftFault();
+	    }
+    }
+    if(Counterus > NO_OF_SAMPLES){
+    	Counts  = 0;
+    	Counterus = 0;
+    	if(CounterAvg >= WIRE_PRESENT){
+    		WireStatus = Present;
+    		CounterAvg = 0;
+    		CheckWireStsFlag = 0;
+    		 HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, 0); //# Disable The Wire Theft Status Signal Enable
+    		HAL_TIM_Base_Stop_IT(&htim12);    //# Timer Update Event Interrupt Every 10us
+    	}
+    else if(CounterAvg <= WIRE_NOTPRESENT){
+    		WireStatus = NotPresent;
+    		CounterAvg = 0;
+    		CheckWireStsFlag = 0;
+    		 HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, 0);
+    		HAL_TIM_Base_Stop_IT(&htim12);    //# Timer Update Event Interrupt Every 10us
+         }
+    }
+    return WireStatus;
+}
+
+
+
+
